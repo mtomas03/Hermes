@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS message_by_id
     content            TEXT,
     logical_timestamp  BIGINT,
     delivery_status    TEXT
-);
+) WITH default_time_to_live = 15552000;
 
 CREATE TABLE IF NOT EXISTS messages_by_conversation
 (
@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS messages_by_conversation
     content            TEXT,
     delivery_status    TEXT,
     PRIMARY KEY ((conversation_id), logical_timestamp, message_id)
-) WITH CLUSTERING ORDER BY (logical_timestamp DESC, message_id DESC);
+) WITH CLUSTERING ORDER BY (logical_timestamp DESC, message_id DESC)
+   AND default_time_to_live = 15552000;
 
 CREATE TABLE IF NOT EXISTS conversations_by_user
 (
