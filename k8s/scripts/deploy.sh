@@ -17,7 +17,7 @@ cd "$SCRIPT_DIR"
 
 echo "[1/8] Starting Minikube"
 if ! minikube status --format='{{.Host}}' 2>/dev/null | grep -q '^Running$'; then
-  minikube start
+  minikube start --driver=docker --container-runtime=docker --cpus=4 --memory=10240
 fi
 
 echo "[2/8] Enabling NGINX Ingress"
