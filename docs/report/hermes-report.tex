@@ -1,0 +1,941 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\makeatletter\setkeys{Gin}{keepaspectratio}\makeatother
+\usepackage{array,booktabs,longtable}
+\usepackage{fvextra}
+\setlength{\emergencystretch}{3em}
+\setlength{\tabcolsep}{3pt}
+\AtBeginEnvironment{longtable}{\small}
+\usepackage[numbers]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalise]{cleveref}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{Hermes \\ \large Final Report for the Distributed Systems Course 2025/2026}
+\author{Martin Tomassi\\\texttt{martin.tomassi@studio.unibo.it}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Hermes is a distributed messaging system for authenticated one-to-one text conversations. Registered users find each other, exchange messages that appear at once when the recipient is connected and recover everything they missed after being offline or after a failure. Messages composed without connectivity are kept on the device and sent automatically when a connection is available. The project treats messaging as a design exercise to address the main distributed systems problems: decoupling the acceptance of a message from its processing, delivery and storage; replicating stateless services and stored data; recovering from the failure of individual components; ordering messages without a shared physical clock and tolerating duplicates. Processing is at-least-once and made idempotent, so repeated events leave the same final state. Messages are ordered per conversation with logical clocks and clients converge on the same history through synchronisation. The message database is replicated, while other supporting components remain single instances. Messages are not end-to-end encrypted and the project is not hardened for production.
+\end{abstract}
+
+\newpage
+
+\section{Concept}\label{sec:concept}
+
+\textbf{Type of product.} Hermes is a one-to-one text messaging service made of a back-end system and a desktop application with a graphical user interface. Its purpose is to allow authenticated users to find other ones, exchange messages in real time when both participants are online and maintain a reliable access to their conversation history even across temporary network interruptions.
+
+\textbf{Use case.}
+
+\begin{itemize}
+\item \textbf{What the software does.} Users register, authenticate, look up other registered users and
+exchange private text messages with them. A message is pushed immediately when the recipient is connected, otherwise they obtain it by synchronising after reconnecting. A message composed while the sender has no connection waits on the sender's device until the back-end accepts it and keeps every accepted message in a durable storage.
+\item \textbf{Where and when.} Users send and read messages from PCs with network access to the service, in
+sessions of any length and at any time. No geographic constraint is assumed.
+\item \textbf{How and on which devices.} Through a desktop application that first authenticates and then
+keeps a persistent connection to the service for real-time exchange in both directions. The application re-establishes that connection on its own after interruptions.
+\item \textbf{Data.} The system stores accounts (username and a protected form of the password),
+messages with their delivery state, conversation membership, a transient record of which users are connected and through which entry point and a local copy of each user's messages on their device.
+\item \textbf{Roles.} A single role, the chat participant, with identical capabilities for every user. There is no administrator.
+\end{itemize}
+
+\textbf{Why distribution is needed.}
+
+\begin{itemize}
+\item \textbf{Concurrent communication and resource sharing.} Many users send and receive at the same time
+and share the same messaging infrastructure; handling connections, validating and processing messages, routing and storage are separable activities that can run on different processes.
+\item \textbf{Availability and fault tolerance.} A message accepted by the service must not be lost when a
+component restarts or fails, and users must be able to resume afterwards. Splitting the system into independently failing parts and replicating the parts that can be replicated, limits the effect of each failure. Distribution here means separate processes and failure units: the prototype does not provide geographic distribution.
+\item \textbf{Message recovery.} Recipients may be unreachable when a message is sent. Durable storage
+and synchronisation let them obtain it later, so the system accepts short-lived differences between what two participants see, as long as their histories converge.
+\item \textbf{Ordering without a global clock.} Participants' devices have no synchronised physical
+clock. Logical clocks give messages a conversation order that respects causality.
+\item \textbf{Scalability.} Stateless services can be replicated to serve more users; computation speed-up
+is not a goal of the project.
+\end{itemize}
+
+\newpage
+
+\section{Requirements Elicitation and Analysis}\label{sec:req}
+
+\subsection{Functional requirements}\label{sec:fr}
+
+\begin{itemize}
+\item \textbf{FR1: Registration and authentication.} A person can create an account and must
+authenticate before using the messaging functions.
+
+\emph{Acceptance criterion:} registration with a valid and unused username succeeds; login succeeds with the correct password and fails with a wrong one; a request to a protected system function, without valid authentication, is rejected.
+
+\item \textbf{FR2: One-to-one messaging.} An authenticated user can send a private text message to
+another registered user.
+
+\emph{Acceptance criterion:} a message sent to an existing user is eventually readable by that user, with sender and content unchanged; a message addressed to an unknown user or to the sender itself is rejected.
+
+\item \textbf{FR3: Real-time delivery.} A message is delivered without manual action when sender and
+recipient are both connected.
+
+\emph{Acceptance criterion:} with both users connected, the message appears in the recipient's application without any refresh action.
+
+\item \textbf{FR4: Recovery of missed messages.} Messages that were not delivered because the
+recipient was offline or disconnected can be recovered.
+
+\emph{Acceptance criterion:} after the recipient reconnects, every message sent during the absence is present in its history, exactly once.
+
+\item \textbf{FR5: Local history.} The application keeps a local copy of the user's messages, which remains even after the application is restarted.
+
+\emph{Acceptance criterion:} after the application is closed and started again within the same login, previously exchanged messages are available from the local copy, even if the back-end is unreachable.
+
+\item \textbf{FR6: Offline composition.} A message written while the connection is unavailable is sent
+automatically once the connectivity returns, without duplicates and user action.
+
+\emph{Acceptance criterion:} a message composed during an outage reaches the recipient exactly once after the outage ends.
+
+\item \textbf{FR7: Conversation ordering.} Messages of a conversation are shown in an order that is
+consistent with causality.
+
+\emph{Acceptance criterion:} if a user composed message $m'$ after having received message $m$, every application, that contains both, shows $m$ before $m'$; messages with no causal relation are shown in the same order on every application.
+
+\item \textbf{FR8: User lookup.} An authenticated user can find a registered user by username in order
+to start a conversation.
+
+\emph{Acceptance criterion:} a search for an existing username returns that user; a search for an unknown username returns no user.
+\end{itemize}
+
+\subsection{Non-functional requirements}\label{sec:nfr}
+
+\begin{itemize}
+\item \textbf{NFR1: Availability.} The service continues to accept messages when a single component or replica fails, as long as at least one durable path remains reachable and degrades predictably otherwise.
+
+\emph{Acceptance criterion:} while a single instance of a replicated component or a supporting one is unavailable, users can still send messages; if no durable path is available, the service returns an explicit rejection within a bounded time rather than losing messages and returns to normal operation after recovery without the need for manual intervention.
+
+\item \textbf{NFR2: Eventual consistency.} The message histories, seen by the participants of a conversation, converge after disconnections and delays.
+
+\emph{Acceptance criterion:} once both participants have synchronised and no new message is sent, both have the same set of messages with the same content, in which each message appears only once.
+
+\item \textbf{NFR3: Responsiveness.} Interaction is fast enough for real-time chat.
+
+\emph{Acceptance criterion:} in normal operation, a message sent between two online users appears in the recipient's interface without noticeable delay.
+
+\item \textbf{NFR4: Reliability and recovery.} The system recovers from transient failures and then reconciles its state.
+
+\emph{Acceptance criterion:} after the restart of a component or the loss of a connection, no accepted message is lost or duplicated in any history and clients resume without manual repair, except for restarting a client that has given up on reconnecting.
+
+\item \textbf{NFR5: Durability.} A message that the system has accepted is not lost because of a transient failure.
+
+\emph{Acceptance criterion:} after the restart of any single component, every message, previously confirmed as accepted, can still be retrieved by its participants.
+
+\item \textbf{NFR6: Scalability.} The system is capable of handling an increasing number of users, messages and connections by adding instances or resources, without changing its logical behaviour.
+
+\emph{Acceptance criterion:} running multiple instances of the connection-handling and processing components yields the same observable behaviour as running one.
+
+\item \textbf{NFR7: Maintainability.} Responsibilities are modular, so that one subsystem can change
+with limited impact on the others.
+
+\emph{Acceptance criterion:} the policies of a component can be applied independently from the infrastructure they use.
+
+\item \textbf{NFR8: Access control.} Only authenticated users can perform protected operations and each one can interact with the system only under its own identity and access only the conversations in which it participates.
+
+\emph{Acceptance criterion:} any request with a missing, malformed or invalid credential is rejected; a user who is not a participant of a conversation cannot read its history or inject messages into it and rejected requests do not disclose conversation contents.
+\end{itemize}
+
+\subsection{Implementation requirements}
+
+No external administrative or political constraints mandate a specific programming language, framework or database technology; these choices emerge from the design in \cref{sec:design}. The only constraint is economic because the project has zero budget for paid cloud infrastructure or proprietary licenses, so the entire system must rely exclusively on open-source software and run locally on a single machine.
+
+\subsection{Relevant distributed system features}\label{sec:features}
+
+\begin{itemize}
+\item \textbf{Transparency} is only partially important. Users see a single entry point and cannot tell how many instances exist, so location and replication are hidden. Failures are partly hidden: transient connection losses trigger automatic reconnection, while persistent unavailability shows up as an explicit rejection (NFR1). For the developer, distribution is explicit by design.
+\item \textbf{Fault tolerance and dependability} are the top priorities. Availability, reliability and data integrity are essential: an accepted message cannot be lost, duplicated or corrupted (NFR4, NFR5). Strictly uninterrupted service is not required, as explicit rejections are acceptable when no durable path is available (NFR1). Safety-critical requirements do not apply.
+\item \textbf{Scalability} is relevant at the logical level: the system must handle an increasing number of users, messages and connections by adding instances or storage capacity without altering behaviour (NFR6). Over time, growth primarily concerns stored history rather than user traffic.
+\item \textbf{Security and trust} matter for authentication and per-user isolation. Storing credentials and private messages requires mandatory authentication (FR1). With a single user role, role-based permissions are unnecessary; authorisation enforces identity-based isolation so users act only as themselves and access only their own conversations (NFR8). End-to-end encryption, transport security and production secret management are out of scope.
+\item \textbf{Resource sharing} is relevant: users share the messaging infrastructure and conversation histories, while back-end components share state and message stores. Lightweight coordination and synchronisation are needed to prevent conflicting updates and ensure history convergence (NFR2), without distributed locks.
+\item \textbf{Openness, interoperability and heterogeneity} play a limited role. The system uses heterogeneous components and standard protocols and data formats to decouple client and back-end services, without requiring interoperability with external systems.
+\item \textbf{Evolvability and maintainability} matter moderately. Long-term post-deployment maintenance is out of scope, but isolating domain policies from infrastructure (NFR7) allows subsystems to be replaced, tested or extended independently.
+\item \textbf{Performance, concurrency and efficiency} are relevant only in certain aspects. Concurrent messaging is expected, with no strict throughput or response-time targets other than NFR3. Since text messaging is I/O-bound rather than CPU-bound, computational efficiency is non-critical. Network bandwidth is negligible for individual messages, but becomes a concern when synchronising large histories after a disconnection.
+\item \textbf{Economy and costs} are not a primary concern. With zero budget for paid infrastructure or external services, operational cost optimisation and resource minimisation are out of scope.
+\end{itemize}
+
+\newpage
+
+\section{Design}\label{sec:design}
+
+\subsection{Architecture}\label{sec:arch}
+
+Hermes combines a client-server architecture with an event-driven back-end. The client-server model supports registration and authentication (FR1), messaging (FR2) and real-time delivery (FR3) and lets the client have a local storage (FR4 to FR6). Inside the back-end, a message is an event produced by one component and consumed by others, so that acceptance of a message is decoupled from its processing, delivery and persistence. The sender then does not wait for storage or routing and the system can accept user requests, while downstream components are slow or briefly unavailable (NFR1, NFR5) and each part can be replicated independently (NFR6). Clients access the back-end through a single entry point, which hides the presence of multiple Gateway instances and distributes incoming client connections among them. The back-end has two kinds of process with distinct responsibilities:
+
+\begin{itemize}
+\item The \emph{Gateway} is the only component reachable by clients. It handles everything related to a client connection: authentication, the real-time sessions, validation of submitted messages, presence registration, publishing accepted messages to the Message Broker and pushing messages and state notifications to connected users. It also serves the request-response functions (user lookup, conversation list and synchronisation).
+\item The \emph{Worker} has no external interface. It consumes events from the Message Broker, persists messages in the Message Storage, determines whether the recipient is reachable based on presence, requests the sending by publishing a delivery event and applies the recipient's acknowledgements to the stored state.
+\end{itemize}
+
+This separation allows the Gateway to answer within a bounded time and enables scaling or restarting Workers without closing active client sessions. Internally, the components follow distinct architectural patterns to keep domain logic and policies separate from infrastructure details (NFR7): the Client adopts a \emph{Model-View-Controller} (MVC) architecture, while both the Gateway and the Worker follow \emph{Ports and Adapters}.
+
+The coupling between Gateway and Worker consists of event streams, the shared Message Storage and Presence Registry. The architecture favours eventual consistency over strong system-wide consistency: temporary differences between participants' message histories are acceptable, provided that synchronisation eventually brings them to the same state (NFR2). Where strong consistency is required, it is enforced locally through conditional writes on single records.
+
+\subsection{Infrastructure}\label{sec:infra}
+
+\subsubsection{Infrastructure components}\label{sec:components}
+
+\begin{figure}
+	\centering
+	\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/comp_logical_infrastructure.png}
+	\caption{Logical infrastructure.}\label{fig:arch}
+\end{figure}
+
+\Cref{fig:arch} shows the components.
+
+\begin{itemize}
+\item \emph{Client:} the desktop application, running on the user's machine, outside the back-end. It holds the user's local copy of messages, outbox and credentials.
+\item \emph{Entry point:} the only network address known to clients. It distributes new connections among the available instances of the Gateway. Once established, an active session remains on a single instance.
+\item \emph{Gateway:} replicated and stateless with respect to persistent data. Each instance has its own identity, used for routing.
+\item \emph{Message Broker:} a persistent, ordered event log with four event streams.
+\item \emph{Worker:} replicated concurrent consumers, where each event is processed by only one Worker at a time.
+\item \emph{Account Storage:} relational data, with guarantees of uniqueness for usernames.
+\item \emph{Message Storage:} a replicated database with conditional writes, containing messages, their state, and conversation membership.
+\item \emph{Presence Registry:} a volatile key-value storage with expiry containing, for each connected user, the Gateway instance that serves it.
+\end{itemize}
+
+\subsubsection{Distribution over the network}\label{sec:distribution}
+
+All back-end components run on a single machine, so replicas are separate processes and failure units but not separate hosts. The Message Storage keeps three copies of each record across three nodes: the loss of a node is tolerated, while the loss of the host is not. The Message Broker, Account Storage and Presence Registry are single instances. In a production deployment, the replicas would be distributed across different hosts and these three components would also be replicated (\cref{sec:future}); the design is not dependent on the co-location. Only the entry point is visible to clients.
+
+\subsubsection{Component discovery and naming}\label{sec:discovery}
+
+Back-end components find each other by name through the orchestration platform's name resolution, with the names specified in the configuration. Clients know a single hostname. Each Gateway instance is identified by a unique, stable name for its entire lifetime, which it writes into the presence entry of every user it serves: the Worker uses that name as the routing destination. At this scale, no separate service discovery system is needed.
+
+\subsection{Modelling}\label{sec:model}
+
+\subsubsection{Domain entities}\label{sec:entities}
+
+\begin{itemize}
+\item \emph{User:} an account with a unique username and a password.
+\item \emph{Session:} the active connection between a Client and a Gateway instance, along with the
+user's presence entry. It is never persisted.
+\item \emph{Conversation:} the context shared by exactly two users. Its identifier is calculated from the participants. The Gateway recomputes it for every submitted message and rejects mismatches. Membership is also recorded in the Message Storage.
+\item \emph{Message:} unique identifier, conversation, sender, recipient, content, logical timestamp and delivery state.
+\end{itemize}
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/class_domain.png}
+\caption{Domain model.}\label{fig:domain}
+\end{figure}
+
+\subsubsection{Mapping between entities and infrastructure}\label{sec:mapping}
+The system divides its state into two parts, which are distributed among the infrastructure components.
+
+Persistent state is organised based on how it is accessed: user accounts reside in the Account Storage, while messages and conversation membership are persisted in the Message Storage. Within Message Storage, the record keyed by the message identifier serves as the \emph{authoritative} entry for the message and its delivery state, while a second copy keyed by conversation serves as a read-optimized projection kept consistent with it through conditional updates and an explicit reconciliation step. In addition to these back-end storage systems, each Client keeps a local copy of its user's messages.
+
+Transient state is stored exclusively in volatile memory and includes active client sessions inside each Gateway instance, as well as user presence and routing entries in the Presence Registry, which the Gateways reconstruct in case of registry loss. 
+
+Accepted messages expire automatically after 180 days, while conversation membership records are kept without expiry; presence entries expire automatically unless they are updated periodically and the Client keeps its local copy until the user logs out, at which point it is deleted.
+
+\subsubsection{Domain events}\label{sec:events}
+
+\begin{longtable}{@{}L{0.25\linewidth}L{0.70\linewidth}@{}}
+\caption{Domain events and how the design realises each: only some become events of the Message
+Broker.}\label{tab:events}\\
+\toprule Domain event & Realisation \\ \midrule \endfirsthead
+\toprule Domain event & Realisation \\ \midrule \endhead
+\bottomrule \endlastfoot
+User registered & request to the Gateway; a record in the Account Storage; no event \\
+User authenticated & request to the Gateway; an access token is issued; nothing stored on the server \\
+Session started / ended & connection or disconnection at a Gateway; presence entry created or removed; no event \\
+Presence changed & write to the Presence Registry by the Gateway (connect, refresh, disconnect); no event \\
+Message created & event \emph{message-created}, published by the Gateway after validation \\
+Delivery requested & event \emph{message-delivery}, published by the Worker for a recipient that is online \\
+Message acknowledged & event \emph{message-acknowledged}, published by the Gateway after the recipient's acknowledgement \\
+Sender state notified & event \emph{message-status-updated}, published by the Worker, after an acknowledgement, when the sender is online \\
+Conversation synchronised & read of a conversation by a client; no event; the client then acknowledges what it received \\
+\end{longtable}
+
+\subsubsection{Exchanged messages}\label{sec:messages}
+
+\begin{longtable}{@{}L{0.34\linewidth}L{0.26\linewidth}L{0.35\linewidth}@{}}
+\caption{Messages and events of the system, classified by kind. The real-time channel is the persistent session between client and Gateway.}\label{tab:messages}\\
+\toprule Concept (kind) & Channel & Meaning \\ \midrule \endfirsthead
+\toprule Concept (kind) & Channel & Meaning \\ \midrule \endhead
+\bottomrule \endlastfoot
+Registration / login (command) & request-response, client to Gateway & creates an account or verifies credentials to issue an access token \\
+Submit message (command) & real-time channel, client to Gateway & asks the Gateway to accept a message \\
+Acknowledge receipt (command) & real-time channel, client to Gateway & confirms that the recipient has stored a message \\
+\emph{message-created} (event) & Message Broker, keyed by conversationId & a validated message must be processed \\
+\emph{message-delivery} (event) & Message Broker, keyed by gatewayId & push a stored message to a user connected to that Gateway \\
+\emph{message-acknowledged} (event) & Message Broker, keyed by messageId & the recipient's client has persisted the message \\
+\emph{message-status-updated} (event) & Message Broker, keyed by gatewayId & notify the sender's Gateway that a message reached the recipient \\
+User lookup (query) & request-response, client to Gateway & searches for a registered user \\
+Conversation list (query) & request-response, client to Gateway & retrieves the user's conversations \\
+Synchronisation request (query) & request-response, client to Gateway & requests the full stored history of one conversation \\
+Registration / login response (response) & request-response, Gateway to client & confirms account creation or returns an access token \\
+Lookup / conversation list response (response) & request-response, Gateway to client & returns the matching user or the user's conversation list \\
+Synchronisation response (response) & request-response, Gateway to client & returns the full stored history of one conversation \\
+Accepted message (notification) & real-time channel, Gateway to sender & confirms that the back-end accepted the submitted message \\
+Pushed message (notification) & real-time channel, Gateway to recipient & delivers a message in real time to the connected recipient \\
+State notification (notification) & real-time channel, Gateway to sender & informs the sender that the recipient's client persisted the message \\
+Error (response) & request-response or real-time channel, Gateway to client & reports a rejected command or query (code, reason) \\
+Reconnect request (control) & real-time channel, Gateway to client & the client has to reconnect and resynchronise \\
+\end{longtable}
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/class_messages.png}
+\caption{Messages exchanged, grouped by channel.}\label{fig:messages}
+\end{figure}
+
+\subsubsection{System state}\label{sec:state}
+
+Users' data consists of registered usernames and their corresponding password hashes in the Account Storage, along with the active authentication token kept on the Client. Session and presence data identify which users are currently logged in and through which Gateway instance they can be reached, by combining the real-time session state, in Gateway memory, with transient routing entries in the Presence Registry. Conversation data includes their deterministic identifiers and membership records that associate each participant with their respective conversations.
+
+Message data forms the core historical state and includes each message's unique identifier, conversation reference, sender, recipient, textual content, logical timestamp and delivery state; this data is persisted in the Message Storage and mirrored locally on participating Clients (where unsent messages also wait in the outbox). No separate synchronisation data is stored on the server: each Client's local messages are the only record of what it already contains and each synchronisation transfers the complete stored history of a conversation.
+
+\subsection{Interaction}\label{sec:interaction}
+
+Components communicate in five ways, chosen by the role of the participants and the kind of state exchanged.
+
+\begin{longtable}{@{}L{0.19\linewidth}L{0.21\linewidth}L{0.25\linewidth}L{0.28\linewidth}@{}}
+\caption{How, when and what components exchange.}\label{tab:interaction}\\
+\toprule Interaction & When & Communication style & What is exchanged \\ \midrule \endfirsthead
+\toprule Interaction & When & Communication style & What is exchanged \\ \midrule \endhead
+\bottomrule \endlastfoot
+Session setup & before messaging and on each reconnection & request-response & credentials, access token, user lookup, conversation list \\
+Synchronisation & right after each connection & request-response & the complete stored history of each conversation \\
+Real-time messaging & while connected & persistent bidirectional session & submission, pushed messages, acceptance notices, acknowledgements, state notifications, errors, control messages \\
+Back-end processing & after a message is accepted & asynchronous event propagation & message-created, delivery request, acknowledgement, state update \\
+Recovery & after a Message Broker outage recovers & push over real-time session, then request-response & reconnect request, then a new synchronisation \\
+\end{longtable}
+
+The request-response phase comes first because the client must know whether access is granted and which state to restore, before entering the real-time phase. Inside the back-end a message travels as an event rather than down one synchronous chain, so the sender does not wait for storage, routing or delivery.
+
+\subsubsection{Message lifecycle}\label{sec:lifecycle}
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/seq_message.png}
+\caption{Message submission, delivery and acknowledgement (normal path).}\label{fig:seqmsg}
+\end{figure}
+
+\Cref{fig:seqmsg} traces a message, while its states are defined in \cref{sec:statuses}.
+
+\begin{enumerate}
+\item The sending client increments the conversation's logical clock, generates the identifier and stores the message locally as \code{PENDING}, queuing it in the client's outbox until the back-end accepts it.
+\item If a real-time session exists, the client submits the message. Otherwise, nothing is sent and the message stays \code{PENDING}: a successful local write does not mean the message was sent.
+\item The Gateway validates the message, publishes \emph{message-created} with bounded retries and answers the sender with an acceptance notification. \emph{Accepted} means only that the back-end took responsibility: it says nothing about the recipient. If the Message Broker is unavailable, the Gateway writes the message to the Message Storage and still answers accepted.
+\item A Worker consumes \emph{message-created}, creates the authoritative record with a conditional
+insert (state \code{PENDING}), completes the projection and looks up the recipient's presence. If the recipient is online it publishes \emph{message-delivery} addressed to the recipient's Gateway instance and advances the state to \code{DELIVERING}; if the recipient is offline or the publication fails it sets \code{STORED}.
+\item Every Gateway consumes \emph{message-delivery}, reacts only on events addressed to itself and pushes
+the message to the recipient's session. Delivery is attempted only: the Gateway gets no confirmation that the frame reached the application. Gateways similarly consume \emph{message-status-updated} events addressed to themselves to forward acknowledgement notifications to connected senders.
+\item The recipient client updates its logical clock, stores the message locally and acknowledges only after the local write succeeds. The Gateway publishes \emph{message-acknowledged}, indicating the authenticated recipient.
+\item A Worker consumes the acknowledgement and advances the state to \code{ACKNOWLEDGED}. It then looks up the sender's presence: if the sender is online, the Worker publishes \emph{message-status-updated} addressed to the sender's Gateway, which pushes an acknowledgement notification (\code{onAcknowledged}) to the sender's client so its local state advances immediately to \code{ACKNOWLEDGED}. If the sender is offline, its local copy converges to \code{ACKNOWLEDGED} at its next synchronisation.
+\item A message whose recipient was offline stays \code{STORED}; it reaches the recipient by
+synchronisation at the next connection, after which the client acknowledges it.
+\end{enumerate}
+
+\subsubsection{Synchronisation}\label{sec:sync}
+
+\begin{figure}
+	\centering
+	\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/seq_auth_sync.png}
+	\caption{Authentication, connection and full synchronisation.}\label{fig:seqsync}
+\end{figure}
+
+As shown in \cref{fig:seqsync}, a client first authenticates with the Gateway (or registers a new account) to obtain an access token, which it stores locally, and then opens a real-time session. The Gateway verifies the token and registers the user's routing entry in the Presence Registry before confirming the session. After every connection or reconnection, the client performs a full synchronisation: it retrieves its list of conversations and, for each one, requests the entire stored history. Provided that the requester is a participant, the Gateway returns the full history; the client merges the messages into its local storage by message identifier with state updates in monotonic order, aligns the conversation's logical clock with the received timestamps, acknowledges any incoming messages that have not yet been acknowledged and clears pending messages from its outbox.
+
+\subsubsection{Logical clocks and ordering}\label{sec:lamport}
+
+To order messages without relying on synchronised physical clocks, each client maintains an independent Lamport logical clock for each conversation. When composing a message, the client increments the conversation's clock and attaches the resulting value as the message's logical timestamp. When receiving a message, the client updates its local clock to the maximum of its current value and the incoming timestamp, plus one. During synchronisation, however, it sets the clock to the maximum of its current value and the received timestamps without incrementing (since synchronisation aligns state rather than representing a new causal event). Both Message Storage and the client sort messages, within a conversation, based on the pair \emph{(logical timestamp, message identifier)}.
+
+This mechanism guarantees causal ordering within each conversation: whenever a user composes a message $m'$ after having processed a message $m$, the protocol ensures that $\mathit{ts}(m) < \mathit{ts}(m')$, so every participant who has both messages sees $m$ before $m'$. If two users send messages concurrently without having observed each other's latest message, their timestamps may coincide: in that case, the unique message identifier serves as a deterministic tie-breaker.
+
+\subsubsection{Interaction patterns}\label{sec:patterns}
+
+Authentication, lookup and synchronisation follow a request-response pattern, while Gateway and Worker coordinate asynchronously via a message broker following a producer-consumer pattern. After a reconnection the client recovers state by pulling it, which is a full one, as explained above. Acknowledgement-based confirmation separates back-end acceptance from persistence at the recipient and propagates that confirmation back to an online sender asynchronously. State reconciliation happens in the Worker, when re-processing a re-delivered event, repairs an incomplete projection in the Message Storage after a partial crash and in the client when merging synchronised history aligns its local copy with the server's state.
+
+\subsection{Behaviour}\label{sec:behaviour}
+
+\begin{longtable}{@{}L{0.15\linewidth}L{0.50\linewidth}L{0.29\linewidth}@{}}
+\caption{Behaviour of each component. The term "stateless" refers to persistent state: every component keeps some transient state.}\label{tab:behaviour}\\
+\toprule Component & Behaviour & State \\ \midrule \endfirsthead
+\toprule Component & Behaviour & State \\ \midrule \endhead
+\bottomrule \endlastfoot
+Client & runs the authentication phase and then the chat session; queues composed messages in the outbox and flushes them when connected; stores sent messages and sends acknowledgements; updates local state on message acceptance or state notifications; reconnects using exponential back-off and re-synchronises on connection or reconnect requests & stateful: local messages, conversations, credentials, logical clocks, active session \\
+Gateway & authenticates requests, validates submitted messages, publishes events or falls back to the Message Storage, serves lookup and synchronisation queries, pushes messages and state notifications to its own sessions, periodically refreshes presence and monitors the Message Broker & stateless for persistent data; holds active sessions, broker-availability state and a username cache \\
+Worker & consumes events idempotently: persists messages, checks reachability from presence, requests delivery, applies acknowledgements and notifies online senders & stateless: relies on the Message Storage, Presence Registry and Message Broker \\
+Presence Registry & stores transient user-to-Gateway routing entries with expiry, updated and conditionally removed by the corresponding Gateway & transient, rebuilt by periodic refresh \\
+Account Storage & stores user accounts & persistent \\
+Message Storage & stores messages and conversation membership; enforces conditional writes & persistent, replicated \\
+Message Broker & stores and delivers the four ordered event streams & persistent \\
+\end{longtable}
+
+\begin{longtable}{@{}L{0.17\linewidth}L{0.20\linewidth}L{0.26\linewidth}L{0.30\linewidth}@{}}
+\caption{Who updates which state, when and how.}\label{tab:updates}\\
+\toprule State & Updated by & When & How \\ \midrule \endfirsthead
+\toprule State & Updated by & When & How \\ \midrule \endhead
+\bottomrule \endlastfoot
+User account & Gateway & upon registration & insert a new user in the Account Storage \\
+Session and presence & Gateway & on connect, periodic refresh and disconnect & holds the session in memory and writes, refreshes or conditionally removes the Presence Registry entry \\
+Conversation membership & Worker (Gateway in fallback) & when processing a newly created message & idempotently records participant membership in the Message Storage \\
+Message records & Worker (Gateway in fallback) & on \emph{message-created} (or broker outage) & performs conditional insert (only if absent) on the authoritative record and projection \\
+Delivery state & Worker & when routing a message and on acknowledgement & applies forward-only conditional update on the authoritative record and projects them \\
+Client local copy & Client & on send, push, acceptance, state notification, synchronisation and logout & merges messages idempotently by identifier, advancing message delivery states forward-only, updates logical clocks or clears data on logout \\
+\end{longtable}
+
+\subsubsection{Message and client state}\label{sec:statuses}
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/state_client.png}
+\caption{Connection behaviour of the client.}\label{fig:stateclient}
+\end{figure}
+
+\Cref{fig:statepresence} shows the reachability of a user as recorded in the Presence Registry; the intermediate state is the time interval during which a user is connected but, due to a loss of the registry, not yet routable.
+
+\begin{figure}
+\centering
+\includegraphics[width=0.7\textwidth,height=0.8\textheight]{figures/state_presence.png}
+\caption{User reachability.}\label{fig:statepresence}
+\end{figure}
+
+\begin{longtable}{@{}L{0.20\linewidth}L{0.18\linewidth}L{0.55\linewidth}@{}}
+\caption{Message delivery states across the back-end (\code{DeliveryState}) and client (\code{ClientState}) lifecycles.}\label{tab:state}\\
+\toprule State & Where & Meaning \\ \midrule \endfirsthead
+\toprule State & Where & Meaning \\ \midrule \endhead
+\bottomrule \endlastfoot
+\code{PENDING} & client, back-end & initial state for a sender's message in the outbox (client) and for a newly created message record awaiting routing (back-end) \\
+\code{SENT} & client only & the back-end accepted the sender's message \\
+\code{STORED} & client, back-end & stored on the server when the recipient was offline, delivery failed or the Gateway wrote via the broker-outage fallback; seen by the sender upon synchronisation \\
+\code{DELIVERING} & client, back-end & a delivery event was published to the recipient's Gateway with receipt still unconfirmed; seen by the sender upon synchronisation \\
+\code{DELIVERED} & client only & initial state on the recipient's client when a pushed message arrives, kept until the local write succeeds \\
+\code{ACKNOWLEDGED} & client, back-end & the recipient's client stored the message locally and acknowledged it, updating the back-end and notifying the sender (via state notification or synchronisation) \\
+\code{FAILED} & client only & the sender's final state when a \code{PENDING} message is permanently rejected or exceeds the maximum transmission attempts \\
+\end{longtable}
+
+As shown in \Cref{fig:statemsg}, the back-end omits \code{DELIVERED}, which exists only temporarily on the recipient's client between the receipt of a push and the completion of the local write, and both sides enforce monotonic progression, so late or duplicate updates never move a state backward.
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/state_message.png}
+\caption{Lifecycles of the message delivery states in the back-end (\code{DeliveryState}) and in the client (\code{ClientState}).}\label{fig:statemsg}
+\end{figure}
+
+\newpage
+
+\subsection{Data and consistency issues}\label{sec:data}
+
+\subsubsection{What is stored, where and why}\label{sec:stored}
+
+User accounts require strict uniqueness and entity integrity, so they are stored in the Account Storage using a relational model. Messages, delivery states and conversation membership are subject to write-heavy workloads and conversation-scoped reads; therefore, they are persisted in the Message Storage using a partitioned, query-driven model that avoids cross-partition joins by maintaining an authoritative record keyed by message identifier for point lookups and state updates, a read-optimised projection keyed by conversation for history retrieval and a user-keyed membership index for listing conversations and verifying access rights.
+
+Transient routing entries map each online user to its corresponding Gateway instance with an expiry time and are kept in the Presence Registry as a volatile key-value database, trading persistence for low-latency lookups, since Gateways can reconstruct lost entries dynamically. On the user device, each Client maintains a local relational database for active user information, the authentication token, conversations and its local message copy (including pending outbox entries), supporting ordered history reads and idempotent merges upon synchronisation.
+
+\subsubsection{Who queries the data}\label{sec:queries}
+
+\begin{longtable}{@{}L{0.14\linewidth}L{0.16\linewidth}L{0.38\linewidth}L{0.26\linewidth}@{}}
+\caption{Queries by component.}\label{tab:queries}\\
+\toprule Component & Store & Queries & Why / when \\ \midrule \endfirsthead
+\toprule Component & Store & Queries & Why / when \\ \midrule \endhead
+\bottomrule \endlastfoot
+Gateway & Account Storage & find user by name; insert user; existence check & registration, login, lookup, recipient validation \\
+Gateway & Message Storage & list a user's conversations; check conversation membership; read a conversation's full history; conditional message and idempotent membership inserts (fallback only) & conversation list, authorisation, synchronisation, broker outage \\
+Gateway & Presence Registry & set, refresh with expiry, conditionally remove an entry & connect, periodic refresh, disconnect \\
+Worker & Message Storage & read a message by identifier; conditional message and idempotent membership inserts; forward-only conditional state update on both message views & idempotent processing, projection reconciliation, message delivery state transitions \\
+Worker & Presence Registry & read the recipient's and sender's entries & determine user reachability and the target Gateway for delivery and state notifications \\
+Client & local database & store, read and clear user information and credential; insert and update messages and conversations; idempotently merge messages by their identifier; read ordered conversation history and pending messages; clear local data & login, session restore, outbound/inbound messaging and message delivery state updates, synchronisation, outbox flush, logout \\
+\end{longtable}
+
+As shown in \cref{tab:queries}, reads dominate the workload because every client connection triggers a full synchronisation of conversation partitions and membership records, which Gateway replicas serve concurrently without locks, since message contents are immutable. Concurrent writes occur when users send messages simultaneously, when a Gateway's fallback write competes with a Worker processing a delayed event or when acknowledgements arrive concurrently with message creation. Instead of distributed locks, the Message Storage resolves these conflicts through the conditional writes detailed in \cref{sec:consistency}.
+
+\subsubsection{Data shared between components}\label{sec:shared}
+
+Events on the Message Broker distribute the workload between the Gateway and the Worker, separating message acceptance from persistence, routing and acknowledgement processing. The Presence Registry shares transient entries relating to user reachability and routing, written by Gateways and read by Workers, to identify each online user's serving Gateway instance, while keeping ephemeral operational state separate from persistent history. The Message Storage acts as a shared and persistent record of conversation membership, immutable message contents and message delivery states, updated by Workers (or Gateways during a broker outage) and read by Gateways during synchronisation; because message contents never change and message delivery states progress forward-only, concurrent updates advance the previously known state monotonically rather than overwriting it.
+
+\subsubsection{Consistency}\label{sec:consistency}
+
+The Message Storage is read from and written to with \emph{majority-quorum} consistency across three replicas, ensuring that every read overlaps the latest successful write as long as at least two replicas remain available. As the two views of the messages are not updated atomically, the Worker (or the Gateway during broker fallback) first creates the authoritative record (\emph{insert-if-absent}) and then inserts the conversation projection in the same way. Every subsequent state change is a conditional forward-only update that succeeds only if the stored state is a valid predecessor of the new one, applied first to the authoritative record and then projected. Consequently, duplicated, retried or out-of-order events cannot reset a message to \code{PENDING} or move its state backwards. If a crash occurs between the two writes, the re-processing of the re-delivered event completes the missing projection, while any divergence that cannot be explained by this write order raises a non-retryable inconsistency error which is logged and skipped.
+
+Concurrent modifications are resolved using the same conditional primitives without distributed locks: when two updates compete for the same state, the losing update reloads the stored current state and continues from there, while concurrent insertions of the same message are handled by the \emph{insert-if-absent} mechanism. As designed, this model does not guarantee atomicity between the two message views or \emph{exactly-once} event processing, relying instead on re-delivery and idempotent writes for convergence.
+
+\subsection{Fault tolerance}\label{sec:ft}
+
+\subsubsection{Replication, federation and data sharing}\label{sec:replication}
+
+The project does not use \emph{data federation}: each component manages the state relating to its own responsibilities. \emph{Data sharing} is the main coordination mechanism among decoupled services. \emph{Replication} occurs only in the cases indicated in \cref{tab:repl}. The table treats each component separately because the Message Storage's guarantees do not extend to the other databases or to the Message Broker, and because replicas of stateless services do not contain replicated data.
+
+\begin{longtable}{@{}L{0.17\linewidth}L{0.27\linewidth}L{0.50\linewidth}@{}}
+\caption{Replication and availability by component.}\label{tab:repl}\\
+\toprule Component & Replication & Consequence \\ \midrule \endfirsthead
+\toprule Component & Replication & Consequence \\ \midrule \endhead
+\bottomrule \endlastfoot
+Message Storage & three copies of each record; majority quorum & one node may be down with reads and writes continuing; two down: storage unavailable \\
+Message Broker & none; streams partitioned & partitions give parallelism, not redundancy; loss of the broker stops the backbone and activates the fallback \\
+Account Storage & none & registration, login and lookup unavailable while it is down; data survives on its volume \\
+Presence Registry & none; volatile & presence lost on restart and reconstructed by periodic refresh \\
+Gateway & $n$ service replicas & replicas share the load; the sessions of a failed instance are lost \\
+Worker & $m$ service replicas & partitions are split among replicas; processing continues on the remaining ones after rebalancing \\
+\end{longtable}
+
+\subsubsection{Heartbeats, timeouts and failure detection}\label{sec:heartbeat}
+
+\begin{itemize}
+\item \textbf{Session keep-alive.} The Client and the Gateway exchange periodic keep-alive signals on the real-time session, in addition to the transport's own detection of a closed connection, so that a silent loss of the session is noticed by both ends.
+\item \textbf{Presence expiry.} Each presence entry expires after a time interval, unless the Gateway refreshes it periodically, and the refresh recreates an entry that has been lost. This is the only liveness signal the back-end uses about Clients and Gateways: if a Gateway crashes, its routing entries simply expire without requiring explicit clean-up.
+\item \textbf{Broker availability flag.} Each Gateway maintains a flag indicating the Message Broker's availability that is cleared on a failed publication and restored by a periodic background probe. On the transition back to available, each Gateway requests its connected clients to reconnect and re-synchronise.
+\item \textbf{Orchestrator health probes.} They verify that a port is open or a database answers, not that the application can process messages.
+\item \textbf{Broker publication timeout.} Publication, from the Gateway to the Message Broker, is subject to a timeout for each attempt and an overall time budget, allowing the Gateway to answer clients within a bounded time and switch to fallback persistence if the broker stalls.
+\item \textbf{Datastore request timeouts.} Operations, from the Gateway and Worker toward the back-end databases, enforce timeouts on requests, so that a non-responsive storage is immediately flagged as an availability failure, triggering degraded acceptance, explicit rejection or retry, rather than blocking execution.
+\item \textbf{Client operation timeouts.} Connection establishment and request-response calls from the client are subject to timeouts, so that an unreachable entry point or Gateway triggers the reconnection loop.
+\end{itemize}
+
+\subsubsection{Retries, fallback persistence and error handling}\label{sec:fallback}
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/seq_messagebroker_fallback.png}
+\caption{Fallback path when the Message Broker is unavailable.}\label{fig:fallback}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Gateway publication.} The Gateway retries a failed publication to the Message Broker a bounded number of times with exponential back-off, inside a total time budget, so that it answers within a bounded time. If publication fails or times out with an unknown outcome, it stops retrying and activates the fallback path.
+\item \textbf{Fallback persistence.} When the Message Broker is unavailable and the Message Storage is reachable, the Gateway writes the message directly using the same conditional inserts as a Worker and answers \emph{accepted}. The message is persisted but is neither pushed in real-time nor routed through a Worker; the recipient obtains it by synchronisation. If a timed-out publication had actually reached the broker, a Worker may later process the event harmlessly thanks to idempotence.
+\item \textbf{Both unavailable.} If both the Message Broker and the Message Storage are unavailable, the Gateway rejects the submission with an explicit error: the client keeps the message \code{PENDING} in its outbox and retransmits it, with the same identifier, on a later session.
+\item \textbf{Recovery of the broker.} Once the Message Broker recovers, the Gateway sends a reconnect request so that connected clients reconnect and run a full synchronisation, fetching the fallback-stored messages.
+\item \textbf{Client reconnection and outbox retries.} On disconnection or connection failure, the Client reconnects through the entry point using exponential back-off up to a bounded number of attempts, transitioning to \code{FAILED} if recovery does not succeed. Messages kept \code{PENDING} in the outbox are retransmitted automatically once a session is established.
+\item \textbf{Gateway instance failure.} If a Gateway instance fails, its active sessions close without state migration: affected clients reconnect with back-off to surviving Gateways, resynchronise and flush their outbox, while stale presence entries expire or are overwritten.
+\item \textbf{Worker instance failure and storage retries.} If a Worker instance fails, the Message Broker rebalances its stream partitions among the remaining Workers and redelivers any events not yet confirmed. When the Message Storage is unavailable, the Worker retries with exponential back-off up to a cap and with no maximum number of attempts, keeping the affected partition blocked until storage recovers so that no message is skipped. Non-retryable errors (a malformed event, a detected inconsistency) are logged and the record is skipped; event consumption is confirmed to the broker only after processing completes, ensuring \emph{at-least-once} processing.
+\item \textbf{Presence Registry unavailable.} When the Presence Registry is unavailable to the Worker, the recipient or sender is treated as offline: the message is stored and reaches the recipient by synchronisation, while a real-time delivery state notification to the sender is skipped (the sender sees the acknowledgement at its next synchronisation).
+\item \textbf{Acknowledgement not recorded.} If the Gateway cannot publish an acknowledgement, it reports an error to the Client and the next synchronisation acknowledges the message again.
+\item \textbf{Account Storage unavailable.} When the Account Storage is unavailable, registration, login and user lookup fail with an explicit unavailable error, while recipient validation accepts the message instead of failing, preferring availability to validation.
+\end{itemize}
+
+\subsubsection{Idempotence and duplicates}\label{sec:idempotence}
+
+Duplicates may come from event re-delivery, concurrent or repeated Worker processing, the Gateway's unknown-outcome fallback, client message retransmissions and repeated acknowledgements. The design mitigates these cases through conditional inserts (\emph{insert-if-absent}), forward-only conditional state transitions, an already-processed check with projection reconciliation in the Worker and client-side deduplication by message identifier with monotonic state updates. These mechanisms follow the idempotent-receiver approach to \emph{at-least-once} delivery: repeated processing does not create duplicate persistent messages or regress their delivery state. However, they do not guarantee \emph{exactly-once} real-time delivery. A recipient may still receive the same push more than once; the client prevents duplicate entries in its local database through identifier-based merge.
+
+\subsubsection{Failure scenarios and Recovery behaviour}\label{sec:recovery}
+
+\begin{longtable}{@{}L{0.30\linewidth}L{0.65\linewidth}@{}}
+\caption{Designed recovery behaviour by failed component.}\label{tab:recovery}\\
+\toprule Failure & What happens \\ \midrule \endfirsthead
+\toprule Failure & What happens \\ \midrule \endhead
+\bottomrule \endlastfoot
+Gateway instance lost or restarted & its sessions close; clients reconnect with back-off through the entry point and re-synchronise; the outbox retransmits \code{PENDING} messages; its presence entries expire or are overwritten \\
+Worker instance lost or restarted & partitions are rebalanced; uncommitted records are redelivered; processing is idempotent \\
+Message Broker down & Gateway falls back to the message storage; recovery by reconnect request and synchronisation \\
+One Message Storage node lost & majority quorum keeps operating; the node rejoins \\
+Message Storage entirely down & storage unavailable; the Worker blocks and retries; the Gateway cannot serve synchronisation and can still accept submissions through the broker, which queue until the Worker resumes; data survives on the nodes' volumes \\
+Presence Registry restart & presence lost; the Worker sees recipients as offline and stores messages; Gateways restore entries within one refresh period; no reconnection needed \\
+Account Storage down & register, login and lookup fail as unavailable; existing tokens keep working for requests and new sessions; messaging continues \\
+Client disconnected & the outbox keeps \code{PENDING} messages; reconnect and synchronize \\
+\end{longtable}
+
+\subsection{Availability}\label{sec:avail}
+
+\emph{Caching.} The Presence Registry stores transient presence and routing information, which changes frequently and is cheap to reconstruct, trading persistence for low-latency lookups. The persistent message history is maintained by the Message Storage and, to reduce latency and read load on back-end databases, replicated locally by the clients, allowing offline reading and idempotent merge upon reconnection. Each Gateway keeps a cache of usernames known to exist, so that validating a recipient does not require querying the Account Storage for every message.
+
+\emph{Load balancing.} The entry point distributes new client connections across the Gateway instances at connection establishment only, without rebalancing long-lived sessions. Inside the back-end, Worker load is balanced by partitioning the event streams across replicas so that events of the same conversation are processed sequentially by one Worker at a time.
+
+\emph{Network partitions.} Client-side disconnections are handled through the local outbox, automatic reconnection and subsequent synchronisation: messages composed while offline remain \code{PENDING} and are re-transmitted once connectivity is restored. Inside the back-end, a partition isolating the Message Storage blocks Worker processing and causes the Gateway to reject new submissions whenever the Message Broker is also unreachable: the system keeps accepting messages as long as at least one persistent path remains reachable and explicitly refuses them, rather than risking data loss, when neither path is available.
+
+\subsection{Security}\label{sec:sec}
+
+\emph{Authentication.} A user proves its identity once with credentials and receives a signed access token with an expiry time. Every subsequent request, as well as the opening of the real-time session, presents the token, allowing the Gateway to verify the signature and expiry locally, without consulting the Account Storage (which is why messaging survives its outage). Passwords are stored only as salted, slow hashes.
+
+\emph{Authorisation.} Access control is identity-based, since the system defines a single user role. Every user action is bound to the authenticated session identity rather than identities supplied by the Client. Conversation access is restricted to its participants and the Gateway validates conversation identifiers against the sender and recipient. The Worker also checks that an acknowledgement originates from the stored recipient.
+
+\emph{Cryptographic schemes.} The system uses password hashing and digital signatures for access tokens. It does not encrypt message payloads, network traffic or stored data.
+
+\newpage
+
+\section{Implementation}\label{sec:impl}
+
+The design feature regarding real-time acknowledgement notifications back to an online sender has not been implemented due to time constraints: the fourth event stream \texttt{message-status-updated}, the Worker's lookup of the sender's presence after an acknowledgement and the STOMP notification to the sender's client do not exist in the code. The Message Broker carries three streams and the sender learns the \texttt{ACKNOWLEDGED} state at its next synchronisation.
+
+Furthermore, due to time constraints, the handling of WebSocket connection-establishment failures has not been fully implemented: such failures do not consistently trigger the reconnection mechanism, as the connection error handler does not invoke the disconnection callback responsible for scheduling retries.
+
+\subsection{Network protocols}\label{sec:protocols}
+
+Client-server communication uses two protocols over TCP (internal broker and database protocols are covered in \cref{sec:dbaccess,sec:tech}):
+
+\begin{itemize}
+\item \textbf{HTTP/REST} handles stateless request-response operations: registration, login, user search, conversation listing and full-history synchronisation (\cref{tab:rest}).
+\item \textbf{STOMP over WebSocket} \citep{stomp12, springstomp} on the \code{/ws} endpoint handles the real-time messaging phase. Clients send commands to application destinations and subscribe to per-user queues (\cref{tab:stomp}).
+\end{itemize}
+
+\begin{longtable}{@{}L{0.08\linewidth}L{0.35\linewidth}L{0.08\linewidth}L{0.41\linewidth}@{}}
+\caption{REST endpoints.}\label{tab:rest}\\
+\toprule Method & Path & Auth & Purpose \\ \midrule \endfirsthead
+\toprule Method & Path & Auth & Purpose \\ \midrule \endhead
+\bottomrule \endlastfoot
+\code{POST} & \code{/api/v1/auth/register} & no & create account \\
+\code{POST} & \code{/api/v1/auth/login} & no & verify credentials, issue token \\
+\code{GET} & \code{/api/v1/users/search?username=} & token & find a registered user \\
+\code{GET} & \code{/api/v1/conversations} & token & conversations of the authenticated user \\
+\code{GET} & \code{/api/v1/sync/{conversationId}} & token & full history of one conversation \\
+\end{longtable}
+
+\begin{longtable}{@{}L{0.22\linewidth}L{0.28\linewidth}L{0.45\linewidth}@{}}
+\caption{STOMP destinations.}\label{tab:stomp}\\
+\toprule Direction & Destination & Purpose \\ \midrule \endfirsthead
+\toprule Direction & Destination & Purpose \\ \midrule \endhead
+\bottomrule \endlastfoot
+Client $\rightarrow$ Gateway & \code{/app/chat.sendMessage} & submit a private message \\
+Client $\rightarrow$ Gateway & \code{/app/chat.ack} & confirm local persistence of a received message \\
+Gateway $\rightarrow$ client & \code{/user/queue/messages} & push an incoming message to a connected recipient \\
+Gateway $\rightarrow$ client & \code{/user/queue/acks} & notify the sender of back-end acceptance \\
+Gateway $\rightarrow$ client & \code{/user/queue/errors} & report a rejected command or validation error \\
+Gateway $\rightarrow$ client & \code{/user/queue/system} & tells the client to reconnect and re-synchronise \\
+\end{longtable}
+
+\subsection{In-transit data representation}\label{sec:repr}
+
+All data in transit is encoded as UTF-8 \textbf{JSON}, chosen because payloads are small text messages where binary formats are unnecessary. HTTP bodies and STOMP frame payloads are \textbf{JSON} objects mapped to Java \code{record} DTOs via \emph{Jackson}, while Kafka event values are serialised as \textbf{JSON} strings and parsed explicitly by consumers.
+
+\subsection{Database access}\label{sec:dbaccess}
+
+\begin{itemize}
+\item \textbf{PostgreSQL} (user accounts) is queried via relational SQL for account creation, credential lookup and username checks \citep{postgres16}.
+\item \textbf{Apache Cassandra} (messages and conversation membership) is queried via CQL (wide-column NoSQL) and compare-and-set lightweight transactions for conditional inserts and forward-only state updates under \emph{majority-quorum} consistency \citep{cassandra41}.
+\item \textbf{Redis} (presence and routing) is accessed as an in-memory key-value database, using hash operations with key expiry and atomic Lua scripts for conditional removal and presence refresh \citep{redis}.
+\item \textbf{SQLite} (client local history and outbox) is queried via relational SQL using prepared statements and conditional upserts for idempotent message merging \citep{sqlite}.
+\end{itemize}
+
+\begin{figure}
+\centering
+\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/class_storage.png}
+\caption{Storage model.}\label{fig:storage}
+\end{figure}
+
+\subsection{Authentication}\label{sec:authn}
+
+User credentials are verified at login using BCrypt password hashes, after which the Gateway issues a signed JWT \citep{jjwt} (HMAC with SHA-256; 24h default expiry) containing the username as subject.
+
+For HTTP requests, a Spring Security filter verifies the bearer token signature and expiration locally without querying PostgreSQL. For WebSocket sessions, the HTTP upgrade at \code{/ws} is permitted and authentication takes place on the STOMP \code{CONNECT} frame via a channel interceptor that validates the token and binds the authenticated identity to the session. The client stores the token in SQLite so valid sessions can be restored across restarts.
+
+Among the back-end components, authentication relies on static credentials and cluster network isolation.
+
+\subsection{Authorisation}\label{sec:authz}
+
+User authorisation is identity-based with a single participant role. Access control is enforced at four points:
+
+\begin{itemize}
+\item \emph{Spring Security filter chain} requires authentication on all HTTP endpoints except registration, login and the WebSocket handshake.
+\item \emph{STOMP message handlers} extract the sender and the recipient exclusively from the authenticated session identity, ignoring sender identifiers in incoming payloads.
+\item \emph{Synchronisation handlers} verify that the authenticated user is a participant in the requested conversation before returning its history.
+\item \emph{Worker acknowledgement processing} applies a receipt confirmation only when the acknowledging user matches the message's stored recipient.
+\end{itemize}
+
+Between back-end components, no per-service permissions are enforced: all services share full read and write access to the databases and message broker.
+
+\subsection{Technological details}\label{sec:tech}
+
+The codebase is structured as a \textbf{Gradle} multi-module \citep{gradle} \textbf{Java 21} project \citep{java21} comprising four modules: \code{client}, \code{server/gateway}, \code{server/worker} and \code{e2e}.
+
+\begin{itemize}
+\item \textbf{Desktop Client} built using \emph{Swing} and a lightweight \emph{Spring Context}. It exploits Spring's reactive \emph{WebClient} (backed by \emph{Reactor Netty}) for non-blocking HTTP requests, \emph{Spring WebSocket} over the standalone \emph{Tyrus} transport for STOMP sessions and \emph{SQLite JDBC} for local persistence.
+\item \textbf{Gateway} implemented with \emph{Spring Boot} \citep{springboot}. It combines \emph{Spring Web} for REST controllers, \emph{Spring Security} \citep{springsecurity} and \emph{jjwt} \citep{jjwt} for authentication and token handling, \emph{Spring WebSocket} for real-time STOMP sessions and \emph{Spring for Apache Kafka} \citep{springkafka} to publish and consume broker events. Persistence goes through \emph{Spring Data JPA} with the \emph{PostgreSQL} driver for accounts, \emph{Spring Data Cassandra} \citep{springcassandra} for the message fallback and \emph{Spring Data Redis} \citep{springredis} for presence.
+\item \textbf{Worker} built with \emph{Spring Boot} \citep{springboot} and \emph{Spring for Apache Kafka} \citep{springkafka} to consume message and acknowledgement streams through consumer-group partition balancing, integrating \emph{Spring Data Cassandra} \citep{springcassandra} and \emph{Spring Data Redis} \citep{springredis} for state updates and presence lookups.
+\item \textbf{Entry point, Messaging and Storage infrastructure.} An \emph{NGINX Ingress} controller \citep{ingressnginx} exposes the single entry point to the back-end, \emph{Apache Kafka} \citep{kafka37} acts as the event backbone and \emph{PostgreSQL} \citep{postgres16}, \emph{Apache Cassandra} \citep{cassandra41} and \emph{Redis} \citep{redis} provide account, message and presence storage respectively.
+\end{itemize}
+
+\newpage
+
+\section{Validation}\label{sec:validation}
+
+\subsection{Automatic testing}\label{sec:autotest}
+
+Validation is automated with \textbf{Gradle} and \textbf{JUnit 5} across the three code modules (\code{client}, \code{server/gateway}, \code{server/worker}) and a dedicated \code{e2e} module.
+
+\textbf{Unit testing.} Individual components are tested in isolation (432 tests in total, \cref{tab:unit}) using \emph{Mockito} along with \emph{AssertJ} and \emph{Reactor Test} for reactive HTTP calls. Thanks to the \emph{Ports and Adapters} architecture (\cref{sec:arch}), domain and resilience policies are verified independently of infrastructure.
+
+\begin{longtable}{@{} p{0.26\textwidth} @{\extracolsep{\fill}} p{0.70\textwidth} @{}}
+	\caption{Unit tests by module and layer.}\label{tab:unit} \\
+	\toprule
+	\textbf{Module and layer} & \textbf{Test focus and rationale} \\
+	\midrule
+	\endfirsthead
+	\multicolumn{2}{c}{\tablename\ \thetable{} (continued)} \\
+	\toprule
+	\textbf{Module and layer} & \textbf{Test focus and rationale} \\
+	\midrule
+	\endhead
+	\midrule
+	\multicolumn{2}{r}{Continued on next page} \\
+	\endfoot
+	\bottomrule
+	\endlastfoot
+	\texttt{client}, controllers & Authentication flow and stored-session restore, conversation opening and sending, connection state machine with exponential back-off and the attempt limit, navigation, and the synchronisation sequence run after every reconnection. \\
+	\texttt{client}, transport & STOMP session handling and WebSocket service: connection, subscriptions, frame submission and error propagation. \\
+	\texttt{client}, services & Registration and login calls, user lookup, local SQLite persistence (idempotent merge by identifier, forward-only states, token storage), Lamport clock updates, outbox queueing and re-transmission with the original identifier and merge of the synchronised history. \\
+	\texttt{server/gateway}, application services & Registration and login, validation of submitted messages (self-send, unknown recipient, non-canonical conversation identifier), bounded publication with retries, fallback to the Message Storage, broker-availability monitoring, presence registration and refresh, session lifecycle, acknowledgement publication, conversation list, synchronisation and user search. \\
+	\texttt{server/gateway}, primary adapters & REST controllers, STOMP controller that takes the sender only from the authenticated identity, delivery-event consumer and connection listener. \\
+	\texttt{server/gateway}, secondary adapters & Cassandra reads and conditional writes, JPA account access, Redis presence scripts, Kafka producers, STOMP notifier, session registry and broker health probe. \\
+	\texttt{server/gateway}, security & Token issuing and verification, bearer-token filter for HTTP and authentication of the STOMP \code{CONNECT} frame. \\
+	\texttt{server/worker}, application services & Idempotent processing of \emph{message-created} (duplicate events, re-delivery after a crash, re-used identifiers with different content), routing from presence, fallback to \code{STORED}, acknowledgements accepted only from the stored recipient and propagation of storage failures so that the event is retried. \\
+	\texttt{server/worker}, primary adapters & Kafka consumers: acknowledgement only after successful processing, handling of malformed events. \\
+	\texttt{server/worker}, secondary adapters & Cassandra adapter (authoritative record, projection, membership, forward-only conditional updates), Redis presence lookups and delivery-event producer. \\
+\end{longtable}
+
+\textbf{Interaction, integration and end-to-end testing.} Component interactions are tested with the \code{e2e} suite (28 tests in total, \cref{tab:e2e}) that runs the production client networking, STOMP and SQLite stack in headless mode against the same Kubernetes deployment. Failures from \cref{sec:recovery} are injected at runtime via \code{kubectl}.
+
+\begin{longtable}{@{} p{0.29\textwidth} @{\extracolsep{\fill}} p{0.67\textwidth} @{}}
+	\caption{E2E test suites and verified scenarios.}\label{tab:e2e} \\
+	\toprule
+	\textbf{Suite} & \textbf{Verified scenarios and rationale} \\
+	\midrule
+	\endfirsthead
+	\multicolumn{2}{c}{\tablename\ \thetable{} (continued)} \\
+	\toprule
+	\textbf{Suite} & \textbf{Verified scenarios and rationale} \\
+	\midrule
+	\endhead
+	\midrule
+	\multicolumn{2}{r}{Continued on next page} \\
+	\endfoot
+	\bottomrule
+	\endlastfoot
+	\multicolumn{2}{l}{\emph{Normal workflows}} \\
+	\texttt{Registration\allowbreak AndAuthentication} & Registration, login with a valid token, rejection of wrong credentials, rejection of protected requests without a valid token. \\
+	\texttt{RealTime\allowbreak Messaging} & A message crosses Gateway, Kafka, Worker, Cassandra and back to the recipient's Gateway and is stored in the recipient's local database. \\
+	\texttt{DeliveryAck} & The recipient's acknowledgement reaches the Worker and the stored state becomes \code{ACKNOWLEDGED}; repeating the synchronisation creates no local duplicates. \\
+	\texttt{FullSync} & A message sent to a disconnected user is stored and recovered exactly once by the full synchronisation. \\
+	\texttt{Lamport\allowbreak CausalOrdering} & Causally related messages get increasing timestamps and are synchronised in causal order; an offline burst is synchronised in send order. \\
+	\texttt{Concurrent\allowbreak MessageOrdering} & A rapid burst of five messages is delivered exactly once, without duplicates, in a deterministic order. \\
+	\texttt{Idempotency} & Duplicate acknowledgements and re-submission of the same message identifier create no duplicate and never revert the state. \\
+	\midrule
+	\multicolumn{2}{l}{\emph{Access control}} \\
+	\texttt{Conversation\allowbreak Authorization} & A non-participant gets \code{403} when synchronising an existing or an unknown conversation, with no disclosure of content or identifiers; a forged conversation identifier is rejected and grants no access. \\
+	\midrule
+	\multicolumn{2}{l}{\emph{Failure injection}} \\
+	\texttt{WebsocketReconnect} & The client drops its session and recovers the missed message after reconnecting; a message composed while the sender is offline stays in the outbox and is retransmitted with the same identifier. \\
+	\texttt{GatewayMultiReplica} & Clients on different Gateways exchange messages and only the recipient's Gateway pushes each one; deleting one Gateway pod leaves the others serving and its clients recover on another replica. \\
+	\texttt{GatewayRestart\allowbreak Recovery} & A rolling restart of all Gateways drops every session; clients reconnect and resume in both directions and a message sent during the blackout is retransmitted once. \\
+	\texttt{WorkerMultiReplica} & Three Workers share the load of many concurrent conversations with consistent final states and re-submitted duplicates; a Worker pod deleted mid-burst loses no message. \\
+	\texttt{WorkerRestart\allowbreak Recovery} & A rolling restart of the Workers while a message is in transit: no loss, rebalancing, idempotent reprocessing, final \code{ACKNOWLEDGED}. \\
+	\texttt{KafkaOutage\allowbreak Recovery} & With Kafka stopped the Gateway stores the message directly and answers accepted; after Kafka returns the recipient recovers it by synchronisation and the stored state reaches \code{ACKNOWLEDGED}. \\
+	\texttt{CassandraNode\allowbreak Failure} & With one of three Cassandra nodes down, messaging continues on quorum; when it returns, no message is lost or duplicated. \\
+	\texttt{CassandraRestart\allowbreak Recovery} & A rolling restart of the Cassandra \code{StatefulSet}: persisted history survives and new messages flow again. \\
+	\texttt{RedisRestart\allowbreak Recovery} & After a Redis restart (no persistence) real-time delivery resumes without reconnection once the Gateways re-register presence and no message is lost. \\
+	\texttt{PostgresOutage\allowbreak StatelessJwt} & While PostgreSQL is down, registration, login and user search answer \code{503}; already issued tokens keep working for REST and new STOMP sessions; expired or wrongly signed tokens are rejected; accounts survive recovery. \\
+\end{longtable}
+
+Regarding the requirements specified in \cref{sec:req}, \code{FR1}--\code{FR4}, \code{FR6}--\code{FR7} and \code{NFR8} are verified by the unit test suites together with the end-to-end tests of the normal workflow and access control, while \code{FR5} and \code{FR8} are covered by unit tests and manual GUI checks (\cref{sec:acceptance}), with \code{FR8} also tested end-to-end during a PostgreSQL outage. \code{NFR1}, \code{NFR2}, \code{NFR4} and \code{NFR5} are validated through the fault-injection suites, \code{NFR3} is verified through the real-time end-to-end tests and manual GUI interaction (\cref{sec:acceptance}) and \code{NFR6} is verified across multi-replica deployments for behavioural equivalence, without load testing.
+
+Only \code{NFR7} is not tested directly, being indirectly supported by the \emph{Model-View-Controller} and \emph{Ports and Adapters} architectures of the components (\cref{sec:arch}), which allow unit tests to verify domain policies and application logic in isolation from infrastructure and transport details.
+
+\textbf{Automation and execution.}\label{sec:autoexec} From the repository root, the unit test suites require only \emph{JDK 21} and run with:
+
+\begin{Verbatim}[breaklines=true,breakanywhere=true,fontsize=\small]
+	./gradlew test
+\end{Verbatim}
+
+The end-to-end suite requires the deployed cluster (\cref{sec:procedure}) and a resolvable \code{hermes.local} host, and runs with:
+
+\begin{Verbatim}[breaklines=true,breakanywhere=true,fontsize=\small]
+	./gradlew e2eTest
+\end{Verbatim}
+
+The CI pipeline automates both stages: on every push or pull request to \texttt{main} and \texttt{develop} (and on manual dispatch), a first job executes \texttt{./gradlew test}; if it succeeds, a second job starts Minikube, runs the deployment script (\code{deploy.sh}), configures \code{/etc/hosts} and executes \code{./gradlew e2eTest}.
+
+\subsection{Acceptance test}\label{sec:acceptance}
+
+Manual testing was limited to the GUI to verify that the user interface worked as expected across the main workflows. The GUI was not tested using an automated tool, as adding a UI automation framework would have introduced additional dependencies and timing-sensitive tests for a minimal interface, while all underlying networking, protocol and SQLite persistence logic is already verified by the headless end-to-end suite.
+
+\newpage
+
+\section{Deployment}\label{sec:deploy}
+
+\begin{figure}
+	\centering
+	\includegraphics[width=1\textwidth,height=0.8\textheight]{figures/deploy_architecture.png}
+	\caption{Deployment architecture.}\label{fig:deploy}
+\end{figure}
+
+\subsection{Containerisation and deployment engineering}
+
+Due to its built-in support for replication, scalability, load balancing and fault tolerance, \textbf{Kubernetes} \citep{k8s} is the technology of choice for orchestrating the containerised back-end on \textbf{Minikube} inside a dedicated \code{hermes-namespace}. The system components are deployed as follows:
+
+\begin{itemize}
+	\item Both the Gateway and the Worker (the stateless services) are deployed as three-replica \code{Deployment}s. The Gateway sits behind a \code{ClusterIP} \code{Service} for internal DNS discovery and traffic distribution across pods, while the Workers run as portless consumers sharing workload via Kafka consumer-group partition assignment.
+	\item Cassandra (three replicas), Kafka (single replica in KRaft mode) and PostgreSQL (single replica) run as \code{StatefulSet}s backed by per-pod \code{PersistentVolumeClaim}s. Cassandra and Kafka pair their client-facing \code{ClusterIP} \code{Service}s with headless \code{Service}s for stable peer and controller discovery. Redis runs as a single-replica \code{Deployment} without persistent storage, as the entries are volatile.
+	\item An NGINX \code{Ingress} serves as the single entry point, routing HTTP and WebSocket traffic to the Gateway \code{Service}.
+\end{itemize}
+
+All Kubernetes manifests are composed declaratively via Kustomize (\code{k8s/kustomization.yaml}) and automated through four scripts in \code{k8s/scripts/}:
+
+\begin{itemize}
+	\item \code{build-images.sh} builds the Gateway and Worker \code{JAR}s and their \emph{Docker} images directly inside Minikube's Docker daemon.
+	\item \code{deploy.sh} automates the setup in dependency order: it starts Minikube (if not already running) and enables the Ingress add-on, builds the images, deploys the datastores, runs the Cassandra schema initialisation \code{Job} and starts the application services once the underlying infrastructure is ready. The same script is invoked by the CI pipeline to deploy the cluster for end-to-end testing.
+	\item \code{status.sh} inspects the state of pods, services, ingress rules and jobs within \code{hermes-namespace}.
+	\item \code{undeploy.sh} tears down all Kustomize-managed resources in the namespace.
+\end{itemize}
+
+\subsection{Prerequisites and software versions}
+
+Building the project and running the back-end cluster require:
+
+\begin{itemize}
+	\item \emph{Docker} \citep{docker}, \emph{Minikube} \citep{minikube}, \emph{kubectl} and \emph{Bash}.
+	\item \emph{JDK 21} \citep{java21} and the \emph{Gradle} wrapper \citep{gradle} to compile the Gateway, Worker, client and test modules.
+	\item Administrator privileges to configure local hostname resolution in the system \code{hosts} file.
+\end{itemize}
+
+The \code{Dockerfile}s and Kubernetes manifests specify the versions of the container images used by the application. The \code{deploy.sh} script configures \emph{Minikube} to use the \emph{Docker} driver and container runtime, allocating 4 CPUs and 10 GB of memory to the local cluster.
+
+\subsection{Installation and deployment procedure}\label{sec:procedure}
+
+From the repository root, the back-end cluster is built and deployed from scratch through the following steps:
+
+\begin{enumerate}
+	\item \textbf{Running the deployment script.} Make the scripts executable and launch \code{deploy.sh}, which starts Minikube (if not already running), enables the NGINX Ingress add-on, invokes \code{build-images.sh}, applies the Kustomize manifests, initialises the Cassandra schema and waits for all services to become ready:
+	\begin{Verbatim}[breaklines=true,breakanywhere=true,fontsize=\small]
+		chmod +x k8s/scripts/*.sh
+		./k8s/scripts/deploy.sh
+	\end{Verbatim}
+	
+	\item \textbf{Exposing the entry point and host resolution.}\label{sec:hosts} The Ingress routes traffic for \code{hermes.local} (the client's default target host). Depending on the host operating system, one entry must be added to \code{/etc/hosts} (or \verb|C:\Windows\System32\drivers\etc\hosts| on Windows):
+	\begin{itemize}
+		\item \emph{Linux:} append the \code{<minikube-ip> hermes.local} line printed at the end of \code{deploy.sh}.
+		\item \emph{Windows and macOS:} append \code{127.0.0.1 hermes.local} and keep \code{minikube tunnel} running in a dedicated terminal so the Ingress is reachable on localhost.
+	\end{itemize}
+\end{enumerate}
+
+Once the cluster is operational, the desktop client can be launched as detailed in \cref{sec:guide}.
+
+\textbf{Expected outcomes.} Upon completion, \code{deploy.sh} prints \code{Hermes deployment is ready.} together with the Minikube IP and the service endpoints (\code{http://hermes.local/} and \code{ws://hermes.local/ws}). Running \code{./k8s/scripts/status.sh} confirms that all pods are \code{Running} and ready, the \code{cassandra-schema} initialisation job is \code{Completed} and the NGINX Ingress is active.
+
+\textbf{Cluster cleanup.} Running \code{./k8s/scripts/undeploy.sh} deletes \code{hermes-namespace} and all resources within it, including the persistent volumes used by the datastores.
+
+\subsection{Configuration and environment variables}
+
+No manual environment variables or configuration files need to be set to deploy and run Hermes locally. Back-end settings are injected into the containers through Kustomize resources: \code{hermes-configmap} provides internal service hostnames, ports and Kafka topic names, while \code{hermes-secrets} supplies the PostgreSQL credentials and the HMAC signing key. In addition, each Gateway pod receives its Kubernetes pod name for presence-based routing, whereas all remaining settings use the defaults defined in \code{application.yml}. On the client side, the default HTTP and WebSocket endpoints and local SQLite file work without additional configuration and can optionally be overridden.
+
+\newpage
+
+\section{User Guide}\label{sec:guide}
+
+\subsection{Prerequisites and Launching the Client}\label{sec:startclient}
+
+From the repository root, once the back-end cluster has been deployed (\cref{sec:deploy}) and local hostname resolution for \code{hermes.local} has been configured, build and launch the client JAR:
+
+\begin{Verbatim}[breaklines=true,breakanywhere=true,fontsize=\small]
+	./gradlew :client:bootJar
+	java -jar client/build/libs/HermesClient.jar
+\end{Verbatim}
+
+Upon startup, the client creates a local SQLite database file named \code{hermes-local.db} in the current working directory. To run multiple user sessions concurrently on the same machine, launch each instance from a separate working directory or specify a distinct database path via a JVM system property:
+
+\begin{Verbatim}[breaklines=true,breakanywhere=true,fontsize=\small]
+	java -Dhermes.client.db-path=/tmp/bob.db \
+	-jar client/build/libs/HermesClient.jar
+\end{Verbatim}
+
+If no valid authentication token is stored in \code{hermes-local.db}, the application opens on the \emph{Login} window (\cref{fig:guilogin}). If the application was previously closed without logging out and the stored JWT is still valid, the client restores the session automatically, connects to the real-time channel, synchronises conversation histories and opens directly on the main \emph{Chat} window (\cref{fig:guichat}).
+
+\subsection{Account Registration}\label{sec:register-guide}
+
+New users create an account from the registration view (\cref{fig:guiregister}):
+
+\begin{enumerate}
+	\item On the \emph{Login} window (\cref{fig:guilogin}), click the \texttt{Don't have an account? Register} link at the bottom of the form.
+	\item Fill in the \texttt{Username}, \texttt{Password} and \texttt{Confirm Password} fields, then click \texttt{Register}. To return to the login screen without registering, click \texttt{Already have an account? Log in}.
+\end{enumerate}
+
+The client enforces that all fields are filled, both password fields match and the password is at least 8 characters long. The back-end enforces that the username is between 3 and 32 characters long, contains only lowercase letters, digits and underscores (\code{_}), and is not already taken.
+
+When registration succeeds, the client automatically redirects to the \emph{Login} window after one second. If validation fails, the username is already registered or the Account Storage (\emph{PostgreSQL}) is unreachable, an error dialog describes the issue and no account is created.
+
+\begin{figure}
+	\centering
+	\includegraphics[width=0.8\textwidth]{figures/gui/hermes_register.png}
+	\caption{Registration window.}\label{fig:guiregister}
+\end{figure}
+
+\subsection{Account Login}\label{sec:login-guide}
+
+Existing users authenticate through the \emph{Login} window (\cref{fig:guilogin}):
+
+\begin{enumerate}
+	\item Enter a registered \texttt{Username} and \texttt{Password}, then click \texttt{Log in}.
+	\item To end an active session, click the \texttt{Logout} button in the top-right corner of the main \emph{Chat} window (\cref{fig:guichat}).
+\end{enumerate}
+
+On valid credentials, the Gateway issues a signed JWT that is persisted in SQLite, closes the authentication window and opens the \emph{Chat} window (\cref{fig:guichat}). Automatically in the background, the client opens a persistent STOMP-over-WebSocket session, retrieves the user's conversation list and full histories, merges them idempotently into local storage and transmits any queued messages. Entering a wrong password triggers an authentication error dialog, while a \emph{PostgreSQL} outage displays a service-unavailability dialog. Clicking \texttt{Logout} closes the real-time session, deletes the stored token and local SQLite message history and returns to the \emph{Login} window; upon a subsequent login, the user's message history is reconstructed from the server via synchronisation.
+
+\begin{figure}
+	\centering
+	\includegraphics[width=0.8\textwidth]{figures/gui/hermes_login.png}
+	\caption{Login window.}\label{fig:guilogin}
+\end{figure}
+
+\subsection{Opening Conversations and Messaging}\label{sec:chat-guide}
+
+Once authenticated, the main \emph{Chat} window (\cref{fig:guichat}) is divided into four areas: a top header displaying the logged-in username and the \texttt{Logout} button; a conversation bar showing the active user (\texttt{Chat with: <username>}) along with a username search box and \texttt{Search / Open} button; a central scrollable message area and a bottom message composition box with a \texttt{Send} button.
+
+\begin{enumerate}
+	\item \textbf{Opening a conversation.} Enter the exact username of another registered user in the \texttt{Username:} field in the upper-right bar and click \texttt{Search / Open}.
+	\item \textbf{Sending a message.} With a conversation open, type the message text (up to 4,096 characters) in the bottom input area and either click \texttt{Send} or press \texttt{Enter} (use \code{Shift+Enter} to insert a newline).
+\end{enumerate}
+
+If the searched username exists, the conversation header updates to \texttt{Chat with: <username>} and the central area displays all locally stored and synchronised messages for that conversation. Searching for your own username, an unknown user or performing a lookup while the back-end is unreachable displays an error dialog.
+
+Submitted messages are immediately appended to the local transcript in the format \code{username: text}, ordered by Lamport logical timestamp (\cref{sec:lamport}). When both participants are connected and have the conversation open, new messages appear in the recipient's transcript automatically without requiring a manual refresh. Exceeding the 4,096-character limit or encountering a local database write failure triggers an error dialog.
+
+\begin{figure}
+	\centering
+	\includegraphics[width=0.8\textwidth]{figures/gui/hermes_chat.png}
+	\caption{Main chat window showing an active conversation between \code{alice} and \code{bob}.}\label{fig:guichat}
+\end{figure}
+
+\subsection{Offline Behaviour and Disconnection Recovery}\label{sec:recoveryguide}
+
+Messages composed while disconnected remain visible in the message area and are transmitted automatically once connectivity returns (\cref{sec:sync,sec:fallback}). Because internal delivery states (\cref{sec:statuses}) and delivery or read indicators (\cref{sec:impl}) are not rendered in the GUI, an offline message appears identical to a sent one. Following a detected disconnection, automatic reconnection attempts run silently in the background. However, failures during WebSocket connection establishment do not necessarily trigger the reconnection loop. After 10 consecutive failed reconnection attempts, the client stops retrying without displaying an error dialog and must be closed and restarted manually. Once reconnected, messages received while offline or from a new contact are fetched automatically, but become visible only after opening the corresponding conversation through the username search bar.
+
+\newpage
+
+\section{Self-evaluation}\label{sec:selfeval}
+
+\subsection{Martin Tomassi}\label{sec:selfeval-martin}
+
+I developed Hermes individually, handling requirements analysis, architecture and protocol design, implementation of the Client, Gateway and Worker, Kubernetes deployment manifests, automated testing and this report.
+
+\textbf{Strengths.}
+\begin{itemize}
+\item \textbf{Architectural decoupling.} Separating stateless Gateways from Workers via Kafka topics and applying Ports and Adapters keeps domain policies independent of infrastructure, allowing components to evolve, scale and be tested in isolation.
+\item \textbf{Lock-free idempotence.} Combining conditional Cassandra writes, an authoritative message record, a conversation projection and Worker-side reconciliation ensures safe \emph{at-least-once} processing without distributed locks.
+\item \textbf{Targeted failure handling.} The system adapts to the specific failure mode: it falls back to direct Cassandra writes during Kafka outages, buffers \code{PENDING} messages in the client's SQLite outbox when the back-end is unreachable and sends acknowledgements only after durable local persistence.
+\item \textbf{Automated deployment and fault-injection testing.} With (\code{deploy.sh}), it is possible to automate Minikube builds and deployments and the CI pipeline runs the unit and end-to-end tests that inject faults across Gateway, Worker, Kafka, Cassandra, Redis and PostgreSQL.
+\end{itemize}
+
+\textbf{Weaknesses and trade-offs.}
+\begin{itemize}
+\item \textbf{Single-host prototype and basic security.} All pods run on one Minikube node with single-instance Kafka, PostgreSQL and Redis. Traffic and stored messages are unencrypted, JWTs lack revocation and rate limiting is absent.
+\item \textbf{Full synchronisation.} Reconnecting clients download the full history of every conversation, causing network overhead to grow linearly with history size.
+\item \textbf{Broadcast delivery.} Delivery events are broadcast to all Gateways and replayed from the beginning when a pod restarts with a new consumer group, causing redundant traffic and event filtering as replicas scale.
+\item \textbf{Limited observability.} Troubleshooting relies solely on reading individual container logs: without metrics, cross-service trace IDs or a dead-letter topic, tracking consumer lag, Cassandra fallback frequency and skipped malformed events requires manual log inspection.
+\end{itemize}
+
+\newpage
+
+\section{Future works}\label{sec:future}
+
+Real-time delivery confirmations back to an online sender can be implemented by adding the fourth Kafka topic, \code{message-status-updated}. After updating a message's state to \code{ACKNOWLEDGED} in Cassandra, the Worker would look up the sender's routing entry in Redis and, if online, publish an event keyed by the sender's \code{gatewayId}. Gateways would consume this stream, filter events addressed to themselves and push the confirmation over STOMP via a dedicated user queue named \code{/user/queue/delivery-status}.
+
+Reconnection traffic can be reduced by replacing full-history transfers with incremental queries, passing the client's last persisted \code{(logical_timestamp, message_id)} tuple so Cassandra returns only newer messages.
+
+A \emph{Kubernetes Horizontal Pod Autoscaler} can dynamically scale Gateways and Workers using custom metrics for CPU utilisation, active WebSocket connections and Kafka consumer lag. 
+
+Deploying across a multi-node cluster requires running replicas on separate hosts and replicating Kafka, PostgreSQL and Redis to eliminate single points of failure, while hardening security through TLS/WSS on the Ingress controller and encrypting message payloads on the client before sending.
+
+The GUI can be extended to render the state already tracked in \code{ClientStateModel}, adding a conversation sidebar, message delivery indicators and a connection status banner with failure alerts. The reconnection mechanism should also be completed so that WebSocket connection-establishment failures consistently trigger retries and exhausted retry attempts produce a visible failure notification, rather than requiring a manual client restart.
+
+\newpage
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
